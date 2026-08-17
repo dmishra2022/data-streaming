@@ -1,0 +1,192 @@
+services:
+  # Kafka with KRaft (No ZooKeeper)
+  kafka:
+    image: apache/kafka:latest
+    container_name: kafka-broker
+    ports:
+      - "9092:29092"
+      - "9093:9093"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Kafka UI for monitoring
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    depends_on:
+      - kafka
+
+  # Spark Master (engine profile: spark)
+  spark-master:
+    image: apache/spark:3.4.0
+    container_name: spark-master
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master --host spark-master --port 7077 --webui-port 8080
+    environment:
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+    ports:
+      - "8081:8080"  # Spark UI
+      - "7077:7077"
+    volumes:
+      - ./spark-streaming:/opt/spark-apps
+      - spark-data:/opt/spark-data
+    profiles: ["spark"]
+
+  # Spark Worker (engine profile: spark)
+  spark-worker:
+    image: apache/spark:3.4.0
+    container_name: spark-worker
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077 --webui-port 8081 -c 2 -m 2G
+    environment:
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+    ports:
+      - "8082:8081"
+    volumes:
+      - ./spark-streaming:/opt/spark-apps
+      - spark-data:/opt/spark-data
+    depends_on:
+      - spark-master
+    profiles: ["spark"]
+
+  # Transaction Producer
+  producer:
+    build: ./producer
+    container_name: transaction-producer
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - PRODUCE_INTERVAL=0.5
+    volumes:
+      - ./producer:/app
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Spark Streaming Job (engine profile: spark)
+  spark-streaming:
+    build: ./spark-streaming
+    container_name: spark-streaming-job
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - SPARK_MASTER_URL=spark://spark-master:7077
+    volumes:
+      - ./spark-streaming:/opt/spark-apps
+      - spark-checkpoints:/tmp/checkpoints
+    depends_on:
+      - spark-master
+      - kafka
+    restart: unless-stopped
+    profiles: ["spark"]
+
+  # Flink JobManager (engine profile: flink)
+  flink-jobmanager:
+    image: flink:1.20.0-java11
+    container_name: flink-jobmanager
+    command: jobmanager
+    ports:
+      - "8083:8081"  # Flink UI
+      - "6123:6123"
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: flink-jobmanager
+        state.backend: hashmap
+        execution.checkpointing.interval: 10s
+        execution.checkpointing.mode: EXACTLY_ONCE
+    volumes:
+      - flink-checkpoints:/tmp/flink-checkpoints
+    profiles: ["flink"]
+
+  # Flink TaskManager (engine profile: flink)
+  flink-taskmanager:
+    image: flink:1.20.0-java11
+    container_name: flink-taskmanager
+    command: taskmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 2
+        taskmanager.memory.process.size: 2048m
+    depends_on:
+      - flink-jobmanager
+    volumes:
+      - flink-checkpoints:/tmp/flink-checkpoints
+    profiles: ["flink"]
+
+  # Flink Streaming Job submitter (engine profile: flink)
+  flink-streaming:
+    build: ./flink-streaming
+    container_name: flink-streaming-job
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - FLINK_JOBMANAGER_HOST=flink-jobmanager
+      - FLINK_JOBMANAGER_PORT=8081
+    depends_on:
+      kafka:
+        condition: service_healthy
+      flink-jobmanager:
+        condition: service_started
+      flink-taskmanager:
+        condition: service_started
+    restart: on-failure
+    profiles: ["flink"]
+
+  # Alert Consumer
+  consumer:
+    build: ./consumer
+    container_name: alert-consumer
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+    volumes:
+      - ./consumer:/app
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Init Kafka Topics
+  init-kafka:
+    build: ./init-kafka
+    container_name: init-kafka
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./init-kafka:/app
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+
+volumes:
+  kafka-data:
+  spark-data:
+  spark-checkpoints:
+  flink-checkpoints:
